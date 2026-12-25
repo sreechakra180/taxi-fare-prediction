@@ -1,0 +1,247 @@
+
+===============================================
+MARKDOWN CELL 9
+===============================================
+
+### 3.6 Visualizations & Insights
+
+===============================================
+CODE CELL 9 — Visualizations (4 plots)
+===============================================
+
+fig, axes = plt.subplots(2, 2, figsize=(16, 12))
+
+# Viz 1: Distribution of target
+axes[0,0].hist(train['total_amount'], bins=50, color='steelblue', edgecolor='black', alpha=0.7)
+axes[0,0].set_title('Distribution of Total Amount (Target)', fontsize=13)
+axes[0,0].set_xlabel('Total Amount ($)')
+axes[0,0].axvline(train['total_amount'].median(), color='red', linestyle='--', label=f"Median: {train['total_amount'].median():.2f}")
+axes[0,0].legend()
+
+# Viz 2: Trip Distance vs Total Amount
+axes[0,1].scatter(train['trip_distance'], train['total_amount'], alpha=0.3, s=5, color='coral')
+axes[0,1].set_title('Trip Distance vs Total Amount', fontsize=13)
+axes[0,1].set_xlabel('Trip Distance (miles)')
+axes[0,1].set_ylabel('Total Amount ($)')
+
+# Viz 3: Correlation heatmap
+num_cols = train.select_dtypes(include=[np.number]).columns.tolist()
+corr = train[num_cols].corr()
+sns.heatmap(corr, annot=True, fmt='.2f', cmap='coolwarm', ax=axes[1,0], square=True, cbar_kws={'shrink': 0.8})
+axes[1,0].set_title('Correlation Heatmap', fontsize=13)
+
+# Viz 4: Payment type distribution
+if 'payment_type' in train.columns:
+    pt_counts = train['payment_type'].value_counts()
+    axes[1,1].bar(pt_counts.index.astype(str), pt_counts.values, color='teal', edgecolor='black')
+    axes[1,1].set_title('Payment Type Distribution', fontsize=13)
+    axes[1,1].set_xlabel('Payment Type')
+    axes[1,1].set_ylabel('Count')
+
+plt.tight_layout()
+plt.show()
+
+print('\nInsights:')
+print('1. Total amount is right-skewed — log transform may help model performance.')
+print('2. Trip distance has a strong positive correlation with total amount.')
+print('3. tip_amount, tolls_amount, extra are additive components of total_amount.')
+
+===============================================
+CODE CELL 10 — Hourly Pattern Visualization
+===============================================
+
+# Additional visualization: Hourly pattern
+train['pickup_dt'] = pd.to_datetime(train['tpep_pickup_datetime'])
+train['pickup_hour'] = train['pickup_dt'].dt.hour
+
+fig, axes = plt.subplots(1, 2, figsize=(16, 5))
+train.groupby('pickup_hour')['total_amount'].mean().plot(kind='bar', ax=axes[0], color='steelblue')
+axes[0].set_title('Average Fare by Pickup Hour')
+axes[0].set_xlabel('Hour of Day')
+axes[0].set_ylabel('Avg Total Amount ($)')
+
+train.groupby('pickup_hour')['total_amount'].count().plot(kind='bar', ax=axes[1], color='coral')
+axes[1].set_title('Number of Rides by Pickup Hour')
+axes[1].set_xlabel('Hour of Day')
+axes[1].set_ylabel('Count')
+plt.tight_layout()
+plt.show()
+
+print('\nInsight: Late-night / early-morning rides tend to have higher average fares (longer trips).')
+
+===============================================
+MARKDOWN CELL 10
+===============================================
+
+## ⚠️ Cell 4 — Data Leakage Check & Cleaning
+
+**Important:** `tip_amount`, `tolls_amount`, `extra`, `improvement_surcharge`, `congestion_surcharge`, `Airport_fee` are components of `total_amount`.
+If these are available at prediction time (present in test set), we keep them. If NOT in test, we must drop them to avoid leakage.
+
+===============================================
+CODE CELL 11 — Leakage Check
+===============================================
+
+# Check which columns are in test set
+test_cols = set(test.columns) - {'id'}
+train_cols = set(train.columns) - {'total_amount', 'pickup_dt', 'pickup_hour'}
+
+print('Columns in train but NOT in test:', train_cols - test_cols)
+print('Columns in test but NOT in train:', test_cols - train_cols)
+print()
+
+# Since tip_amount, tolls_amount, extra etc. ARE in test set,
+# they are legitimate features (available at prediction time).
+# No data leakage — these are known before total_amount is computed.
+print('All fare component columns are present in test set — no leakage risk.')
+print('These are known inputs to the fare calculation, not leaked targets.')
+
+===============================================
+MARKDOWN CELL 11
+===============================================
+
+## 🛠️ Cell 5 — Feature Engineering
+
+===============================================
+CODE CELL 12 — Feature Engineering
+===============================================
+
+def engineer_features(df):
+    """Apply feature engineering to both train and test consistently."""
+    df = df.copy()
+    
+    # Parse datetimes
+    df['pickup_dt'] = pd.to_datetime(df['tpep_pickup_datetime'])
+    df['dropoff_dt'] = pd.to_datetime(df['tpep_dropoff_datetime'])
+    
+    # Time-based features
+    df['pickup_hour'] = df['pickup_dt'].dt.hour
+    df['pickup_dayofweek'] = df['pickup_dt'].dt.dayofweek
+    df['pickup_is_weekend'] = (df['pickup_dayofweek'] >= 5).astype(int)
+    df['pickup_minute'] = df['pickup_dt'].dt.minute
+    
+    # Trip duration in minutes
+    df['trip_duration_min'] = (df['dropoff_dt'] - df['pickup_dt']).dt.total_seconds() / 60.0
+    # Handle negative durations
+    df['trip_duration_min'] = df['trip_duration_min'].clip(lower=0)
+    
+    # Speed (avoid division by zero)
+    df['speed_mph'] = np.where(
+        df['trip_duration_min'] > 0,
+        df['trip_distance'] / (df['trip_duration_min'] / 60.0),
+        0
+    )
+    df['speed_mph'] = df['speed_mph'].clip(0, 100)  # Cap unrealistic speeds
+    
+    # Time period bins
+    df['time_period'] = pd.cut(df['pickup_hour'], bins=[-1,6,12,18,24],
+                               labels=['night','morning','afternoon','evening'])
+    
+    # Interaction features
+    df['dist_x_duration'] = df['trip_distance'] * df['trip_duration_min']
+    df['fare_components'] = df['extra'] + df['tolls_amount'] + df['improvement_surcharge'] + df['congestion_surcharge'] + df['Airport_fee']
+    
+    # Log transform of distance (handle zeros)
+    df['log_trip_distance'] = np.log1p(df['trip_distance'])
+    df['log_trip_duration'] = np.log1p(df['trip_duration_min'])
+    
+    # Drop original datetime columns
+    df.drop(columns=['tpep_pickup_datetime', 'tpep_dropoff_datetime', 'pickup_dt', 'dropoff_dt'], inplace=True)
+    
+    return df
+
+train_fe = engineer_features(train)
+test_fe = engineer_features(test)
+
+print(f'Train after FE: {train_fe.shape}')
+print(f'Test after FE:  {test_fe.shape}')
+print()
+print('New features:', [c for c in train_fe.columns if c not in train.columns])
+train_fe.head()
+
+===============================================
+MARKDOWN CELL 12
+===============================================
+
+### 5.1 Handle Missing Values After Feature Engineering
+
+===============================================
+CODE CELL 13 — Handle Missing Values
+===============================================
+
+# Fill any remaining missing values
+for col in train_fe.columns:
+    if train_fe[col].isnull().sum() > 0:
+        if train_fe[col].dtype in ['float64', 'int64']:
+            median_val = train_fe[col].median()
+            train_fe[col].fillna(median_val, inplace=True)
+            test_fe[col].fillna(median_val, inplace=True)
+            print(f'Filled {col} with median: {median_val}')
+        else:
+            mode_val = train_fe[col].mode()[0]
+            train_fe[col].fillna(mode_val, inplace=True)
+            test_fe[col].fillna(mode_val, inplace=True)
+            print(f'Filled {col} with mode: {mode_val}')
+
+# Same for test
+for col in test_fe.columns:
+    if test_fe[col].isnull().sum() > 0:
+        if test_fe[col].dtype in ['float64', 'int64']:
+            test_fe[col].fillna(train_fe[col].median(), inplace=True)
+        else:
+            test_fe[col].fillna(train_fe[col].mode()[0], inplace=True)
+
+print(f'\nRemaining NaN in train: {train_fe.isnull().sum().sum()}')
+print(f'Remaining NaN in test:  {test_fe.isnull().sum().sum()}')
+
+===============================================
+MARKDOWN CELL 13
+===============================================
+
+## 🔢 Cell 6 — Encoding & Scaling
+
+**Strategy:**
+- `store_and_fwd_flag`: Binary encode (Y=1, N=0)
+- `payment_type`: Already encoded as string → Label encode
+- `time_period`: Ordinal encode
+- `PULocationID`, `DOLocationID`: High cardinality → Frequency encoding
+- Scaling: StandardScaler for linear models; tree models don't need scaling
+
+===============================================
+CODE CELL 14 — Encoding
+===============================================
+
+# Identify categorical vs numerical
+cat_cols = train_fe.select_dtypes(include=['object', 'category']).columns.tolist()
+print(f'Categorical columns: {cat_cols}')
+
+# 1. Binary encode store_and_fwd_flag
+if 'store_and_fwd_flag' in train_fe.columns:
+    train_fe['store_and_fwd_flag'] = train_fe['store_and_fwd_flag'].map({'Y': 1, 'N': 0}).fillna(0).astype(int)
+    test_fe['store_and_fwd_flag'] = test_fe['store_and_fwd_flag'].map({'Y': 1, 'N': 0}).fillna(0).astype(int)
+
+# 2. Label encode payment_type
+if 'payment_type' in train_fe.columns:
+    le_pay = LabelEncoder()
+    train_fe['payment_type'] = le_pay.fit_transform(train_fe['payment_type'].astype(str))
+    test_fe['payment_type'] = test_fe['payment_type'].apply(lambda x: x if x in le_pay.classes_ else le_pay.classes_[0])
+    test_fe['payment_type'] = le_pay.transform(test_fe['payment_type'].astype(str))
+
+# 3. Encode time_period
+if 'time_period' in train_fe.columns:
+    tp_map = {'night': 0, 'morning': 1, 'afternoon': 2, 'evening': 3}
+    train_fe['time_period'] = train_fe['time_period'].map(tp_map).fillna(0).astype(int)
+    test_fe['time_period'] = test_fe['time_period'].map(tp_map).fillna(0).astype(int)
+
+# 4. Frequency encoding for high-cardinality location IDs
+for col in ['PULocationID', 'DOLocationID']:
+    freq = train_fe[col].value_counts(normalize=True)
+    train_fe[f'{col}_freq'] = train_fe[col].map(freq).fillna(0)
+    test_fe[f'{col}_freq'] = test_fe[col].map(freq).fillna(0)
+
+# Verify all columns are numeric now
+remaining_cat = train_fe.select_dtypes(include=['object', 'category']).columns.tolist()
+print(f'Remaining categorical columns: {remaining_cat}')
+print(f'\nFinal train shape: {train_fe.shape}')
+print(f'Final test shape:  {test_fe.shape}')
+

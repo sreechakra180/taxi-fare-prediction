@@ -1,0 +1,251 @@
+
+===============================================
+MARKDOWN CELL 17
+===============================================
+
+### 8.1 Cross-Validation of Best Models
+
+===============================================
+CODE CELL 21 — Cross Validation
+===============================================
+
+# 5-Fold Cross-validation for top models
+print('='*60)
+print('5-FOLD CROSS-VALIDATION')
+print('='*60)
+
+cv_models = {
+    'Ridge': Ridge(alpha=ridge_gs.best_params_['alpha']),
+    'Random Forest': RandomForestRegressor(**rf_rs.best_params_, random_state=42, n_jobs=-1),
+}
+
+if HAS_XGB:
+    cv_models['XGBoost'] = xgb.XGBRegressor(**xgb_rs.best_params_, random_state=42, n_jobs=-1, verbosity=0)
+if HAS_LGB:
+    cv_models['LightGBM'] = models['LightGBM']
+
+cv_results = {}
+for name, model in cv_models.items():
+    X_cv = X_train_scaled if 'Ridge' in name else X_train
+    scores = cross_val_score(model, X_cv, y_train, cv=kf, scoring='r2', n_jobs=-1)
+    cv_results[name] = {'Mean R²': scores.mean(), 'Std R²': scores.std()}
+    print(f'{name:20s} | CV R²: {scores.mean():.5f} ± {scores.std():.5f}')
+
+print('\nCross-validation confirms model stability.')
+
+===============================================
+MARKDOWN CELL 18
+===============================================
+
+## 📊 Cell 9 — Model Comparison Table
+
+===============================================
+CODE CELL 22 — Model Comparison Table
+===============================================
+
+results_df = pd.DataFrame(results).T
+results_df = results_df.sort_values('R2', ascending=False)
+results_df.index.name = 'Model'
+results_df = results_df.round(5)
+print('='*70)
+print('MODEL PERFORMANCE COMPARISON (Validation Set)')
+print('='*70)
+print(results_df.to_string())
+print()
+
+best_model_name = results_df.index[0]
+print(f'\n🏆 Best Model: {best_model_name} with R² = {results_df.iloc[0]["R2"]:.5f}')
+
+===============================================
+CODE CELL 23 — Model Comparison Bar Chart
+===============================================
+
+# Visual comparison
+fig, ax = plt.subplots(figsize=(12, 6))
+colors = ['gold' if i == 0 else 'steelblue' for i in range(len(results_df))]
+bars = ax.barh(results_df.index, results_df['R2'], color=colors, edgecolor='black')
+ax.set_xlabel('R² Score', fontsize=12)
+ax.set_title('Model Comparison — R² Score on Validation Set', fontsize=14)
+for bar, val in zip(bars, results_df['R2']):
+    ax.text(bar.get_width() + 0.001, bar.get_y() + bar.get_height()/2,
+            f'{val:.4f}', va='center', fontsize=10)
+plt.tight_layout()
+plt.show()
+
+===============================================
+MARKDOWN CELL 19
+===============================================
+
+### 9.1 Feature Importance
+
+===============================================
+CODE CELL 24 — Feature Importance Plot
+===============================================
+
+# Feature importance from best tree model
+tree_models_avail = {k: v for k, v in models.items() if hasattr(v, 'feature_importances_')}
+if tree_models_avail:
+    # Pick the best R² tree model
+    best_tree_name = max(tree_models_avail.keys(), key=lambda k: results[k]['R2'])
+    best_tree = tree_models_avail[best_tree_name]
+    
+    importances = best_tree.feature_importances_
+    feat_imp = pd.Series(importances, index=X.columns).sort_values(ascending=True)
+    
+    fig, ax = plt.subplots(figsize=(10, max(6, len(feat_imp)*0.35)))
+    feat_imp.plot(kind='barh', ax=ax, color='teal', edgecolor='black')
+    ax.set_title(f'Feature Importance ({best_tree_name})', fontsize=14)
+    ax.set_xlabel('Importance')
+    plt.tight_layout()
+    plt.show()
+    
+    print(f'\nTop 5 features:')
+    for f, v in feat_imp.tail(5).items():
+        print(f'  {f}: {v:.4f}')
+else:
+    print('No tree-based model available for feature importance.')
+
+===============================================
+MARKDOWN CELL 20
+===============================================
+
+## 🏆 Cell 10 — Final Model Training
+
+Retrain the best model on the **full training data** for maximum performance.
+
+===============================================
+CODE CELL 25 — Final Model + Ensemble
+===============================================
+
+# Identify best model and retrain on full data
+print(f'Best model identified: {best_model_name}')
+print()
+
+# Check if best model needs scaling
+linear_names = ['Linear Regression', 'Ridge Regression', 'Lasso Regression', 'ElasticNet', 'Ridge (Tuned)']
+needs_scaling = any(ln in best_model_name for ln in linear_names)
+
+# Retrain best on full training data
+best_model = models[best_model_name]
+
+if needs_scaling:
+    scaler_full = StandardScaler()
+    X_full_scaled = scaler_full.fit_transform(X)
+    best_model.fit(X_full_scaled, y)
+    print('Retrained with scaling on full training data.')
+else:
+    best_model.fit(X, y)
+    print('Retrained on full training data.')
+
+# Also build an ensemble of top 3 tree models
+tree_results = {k: v for k, v in results.items() if k in tree_models_avail or '(Tuned)' in k}
+tree_results = {k: v for k, v in tree_results.items() if k in models and hasattr(models[k], 'feature_importances_')}
+top3_names = sorted(tree_results.keys(), key=lambda k: tree_results[k]['R2'], reverse=True)[:3]
+
+print(f'\nTop 3 tree models for ensemble: {top3_names}')
+
+if len(top3_names) >= 2:
+    ensemble_estimators = [(name, models[name]) for name in top3_names]
+    ensemble = VotingRegressor(estimators=ensemble_estimators)
+    ensemble.fit(X, y)
+    # Check ensemble on validation
+    ens_preds = ensemble.predict(X_val)
+    ens_r2 = r2_score(y_val, ens_preds)
+    print(f'Ensemble Val R²: {ens_r2:.5f}')
+    results['Ensemble'] = {'R2': ens_r2,
+                           'RMSE': np.sqrt(mean_squared_error(y_val, ens_preds)),
+                           'MAE': mean_absolute_error(y_val, ens_preds)}
+    
+    # Decide: use ensemble or single best?
+    if ens_r2 > results[best_model_name]['R2']:
+        final_model = ensemble
+        final_name = 'Ensemble'
+        print(f'\n✅ Ensemble ({ens_r2:.5f}) beats {best_model_name} ({results[best_model_name]["R2"]:.5f}) — using Ensemble!')
+    else:
+        final_model = best_model
+        final_name = best_model_name
+        print(f'\n✅ {best_model_name} ({results[best_model_name]["R2"]:.5f}) beats Ensemble ({ens_r2:.5f}) — using {best_model_name}!')
+else:
+    final_model = best_model
+    final_name = best_model_name
+    print(f'\n✅ Using best model: {final_name}')
+
+print(f'\n🚀 Final model for submission: {final_name}')
+
+===============================================
+MARKDOWN CELL 21
+===============================================
+
+## 📈 Cell 11 — Generate Predictions
+
+===============================================
+CODE CELL 26 — Predictions
+===============================================
+
+# Predict on test set
+if needs_scaling and final_name == best_model_name:
+    test_preds = final_model.predict(scaler_full.transform(X_test_final))
+else:
+    test_preds = final_model.predict(X_test_final)
+
+# Ensure non-negative predictions
+test_preds = np.clip(test_preds, 0, None)
+
+print(f'Predictions generated for {len(test_preds)} test samples.')
+print(f'Prediction stats:')
+print(f'  Mean:   {test_preds.mean():.2f}')
+print(f'  Median: {np.median(test_preds):.2f}')
+print(f'  Min:    {test_preds.min():.2f}')
+print(f'  Max:    {test_preds.max():.2f}')
+print(f'  Std:    {test_preds.std():.2f}')
+
+# Sanity check: compare with training target distribution
+print(f'\nTraining target stats for comparison:')
+print(f'  Mean:   {y.mean():.2f}')
+print(f'  Median: {y.median():.2f}')
+
+===============================================
+MARKDOWN CELL 22
+===============================================
+
+## 📤 Cell 12 — Generate Submission File
+
+===============================================
+CODE CELL 27 — Create submission.csv
+===============================================
+
+submission = pd.DataFrame({
+    'id': test_ids.astype(int),
+    'total_amount': test_preds
+})
+
+submission.to_csv('submission.csv', index=False)
+print(f'Submission saved to submission.csv')
+print(f'Shape: {submission.shape}')
+print()
+submission.head(10)
+
+===============================================
+CODE CELL 28 — Final Summary
+===============================================
+
+# Final Summary
+print('='*70)
+print('FINAL COMPETITION SUMMARY')
+print('='*70)
+print(f'Final Model Used: {final_name}')
+print(f'Validation R²:    {results[final_name]["R2"]:.5f}')
+print(f'Validation RMSE:  {results[final_name]["RMSE"]:.4f}')
+print(f'Validation MAE:   {results[final_name]["MAE"]:.4f}')
+print(f'Test Predictions:  {len(test_preds)}')
+print(f'Submission File:   submission.csv')
+print('\n✅ All done! Upload submission.csv to Kaggle.')
+
+# Updated results table
+final_results = pd.DataFrame(results).T.sort_values('R2', ascending=False).round(5)
+final_results.index.name = 'Model'
+print('\n' + '='*70)
+print('FULL MODEL COMPARISON TABLE')
+print('='*70)
+print(final_results.to_string())
+

@@ -1,0 +1,390 @@
+
+==========================================================================
+REPLACE THESE CELLS IN YOUR KAGGLE NOTEBOOK TO BOOST SCORE FROM 0.77
+Only replace the cells mentioned below. Keep all other cells as-is.
+==========================================================================
+
+
+===============================================
+REPLACE CODE CELL 12 — Feature Engineering (IMPROVED)
+(This replaces the old engineer_features function)
+===============================================
+
+def engineer_features(df):
+    """Apply feature engineering to both train and test consistently."""
+    df = df.copy()
+    
+    # Parse datetimes
+    df['pickup_dt'] = pd.to_datetime(df['tpep_pickup_datetime'])
+    df['dropoff_dt'] = pd.to_datetime(df['tpep_dropoff_datetime'])
+    
+    # Time-based features
+    df['pickup_hour'] = df['pickup_dt'].dt.hour
+    df['pickup_dayofweek'] = df['pickup_dt'].dt.dayofweek
+    df['pickup_is_weekend'] = (df['pickup_dayofweek'] >= 5).astype(int)
+    df['pickup_minute'] = df['pickup_dt'].dt.minute
+    
+    # Trip duration in minutes
+    df['trip_duration_min'] = (df['dropoff_dt'] - df['pickup_dt']).dt.total_seconds() / 60.0
+    df['trip_duration_min'] = df['trip_duration_min'].abs()  # Handle negative durations
+    
+    # Speed (avoid division by zero)
+    df['speed_mph'] = np.where(
+        df['trip_duration_min'] > 0,
+        df['trip_distance'] / (df['trip_duration_min'] / 60.0),
+        0
+    )
+    df['speed_mph'] = df['speed_mph'].clip(0, 100)
+    
+    # ===========================================================
+    # KEY FEATURE: Sum of all known fare components
+    # total_amount = fare_amount + tip + extra + tolls + surcharges
+    # fare_amount is NOT in features, so model must learn it
+    # But all OTHER components ARE known — sum them!
+    # ===========================================================
+    df['known_fare_sum'] = (
+        df['tip_amount'] + 
+        df['extra'] + 
+        df['tolls_amount'] + 
+        df['improvement_surcharge'] + 
+        df['congestion_surcharge'] + 
+        df['Airport_fee']
+    )
+    
+    # Time period bins
+    df['time_period'] = pd.cut(df['pickup_hour'], bins=[-1,6,12,18,24],
+                               labels=['night','morning','afternoon','evening'])
+    
+    # Interaction features
+    df['dist_x_duration'] = df['trip_distance'] * df['trip_duration_min']
+    df['dist_per_min'] = np.where(df['trip_duration_min'] > 0, 
+                                   df['trip_distance'] / df['trip_duration_min'], 0)
+    
+    # Estimated base fare (NYC taxi: $3.50 base + $0.50/unit)
+    df['est_meter_fare'] = 3.50 + (df['trip_distance'] * 2.50)
+    
+    # Rush hour flag
+    df['is_rush_hour'] = ((df['pickup_hour'] >= 7) & (df['pickup_hour'] <= 9) | 
+                          (df['pickup_hour'] >= 16) & (df['pickup_hour'] <= 19)).astype(int)
+    
+    # Night surcharge indicator
+    df['is_night'] = ((df['pickup_hour'] >= 20) | (df['pickup_hour'] <= 6)).astype(int)
+    
+    # Log transforms
+    df['log_trip_distance'] = np.log1p(df['trip_distance'])
+    df['log_trip_duration'] = np.log1p(df['trip_duration_min'])
+    df['log_tip'] = np.log1p(df['tip_amount'].clip(lower=0))
+    
+    # Polynomial features for distance
+    df['trip_distance_sq'] = df['trip_distance'] ** 2
+    
+    # Drop original datetime columns
+    df.drop(columns=['tpep_pickup_datetime', 'tpep_dropoff_datetime', 'pickup_dt', 'dropoff_dt'], inplace=True)
+    
+    return df
+
+train_fe = engineer_features(train)
+test_fe = engineer_features(test)
+
+print(f'Train after FE: {train_fe.shape}')
+print(f'Test after FE:  {test_fe.shape}')
+print()
+print('New features:', [c for c in train_fe.columns if c not in train.columns])
+train_fe.head()
+
+
+===============================================
+REPLACE CODE CELL 17 — Train All Models (IMPROVED)
+(Replaces the old model training cell with better hyperparams)
+===============================================
+
+results = {}
+models = {}
+
+def evaluate_model(name, model, X_tr, y_tr, X_v, y_v, use_log=False):
+    """Train, predict, evaluate and store results."""
+    model.fit(X_tr, y_tr)
+    preds = model.predict(X_v)
+    if use_log:
+        preds = np.expm1(preds)
+        y_true = np.expm1(y_v)
+    else:
+        y_true = y_v
+    preds = np.clip(preds, 0, None)
+    r2 = r2_score(y_true, preds)
+    rmse = np.sqrt(mean_squared_error(y_true, preds))
+    mae = mean_absolute_error(y_true, preds)
+    results[name] = {'R2': r2, 'RMSE': rmse, 'MAE': mae}
+    models[name] = model
+    print(f'{name:30s} | R²: {r2:.5f} | RMSE: {rmse:.4f} | MAE: {mae:.4f}')
+    return model
+
+print('='*80)
+print('MODEL TRAINING & EVALUATION')
+print('='*80)
+
+# Model 1: Linear Regression
+evaluate_model('Linear Regression', LinearRegression(), X_train_scaled, y_train, X_val_scaled, y_val)
+
+# Model 2: Ridge
+evaluate_model('Ridge Regression', Ridge(alpha=1.0), X_train_scaled, y_train, X_val_scaled, y_val)
+
+# Model 3: Lasso
+evaluate_model('Lasso Regression', Lasso(alpha=0.01), X_train_scaled, y_train, X_val_scaled, y_val)
+
+# Model 4: ElasticNet
+evaluate_model('ElasticNet', ElasticNet(alpha=0.01, l1_ratio=0.5), X_train_scaled, y_train, X_val_scaled, y_val)
+
+# Model 5: Random Forest
+evaluate_model('Random Forest', RandomForestRegressor(n_estimators=500, max_depth=20, min_samples_leaf=2, random_state=42, n_jobs=-1),
+               X_train, y_train, X_val, y_val)
+
+# Model 6: Gradient Boosting
+evaluate_model('Gradient Boosting', GradientBoostingRegressor(n_estimators=500, max_depth=6, learning_rate=0.05, subsample=0.8, random_state=42),
+               X_train, y_train, X_val, y_val)
+
+# Model 7: XGBoost
+if HAS_XGB:
+    evaluate_model('XGBoost', xgb.XGBRegressor(n_estimators=1000, max_depth=7, learning_rate=0.05,
+                   subsample=0.8, colsample_bytree=0.8, reg_alpha=0.1, reg_lambda=1.0,
+                   random_state=42, n_jobs=-1, verbosity=0),
+                   X_train, y_train, X_val, y_val)
+
+# Model 8: LightGBM
+if HAS_LGB:
+    evaluate_model('LightGBM', lgb.LGBMRegressor(n_estimators=1000, max_depth=8, learning_rate=0.05,
+                   subsample=0.8, colsample_bytree=0.8, reg_alpha=0.1, reg_lambda=1.0,
+                   num_leaves=63, random_state=42, n_jobs=-1, verbose=-1),
+                   X_train, y_train, X_val, y_val)
+
+# Model 9: CatBoost
+if HAS_CB:
+    evaluate_model('CatBoost', CatBoostRegressor(iterations=1000, depth=7, learning_rate=0.05,
+                   l2_leaf_reg=3, random_state=42, verbose=0),
+                   X_train, y_train, X_val, y_val)
+
+# Model 10: Decision Tree
+evaluate_model('Decision Tree', DecisionTreeRegressor(max_depth=15, min_samples_leaf=5, random_state=42),
+               X_train, y_train, X_val, y_val)
+
+print('\nAll models trained successfully!')
+
+
+===============================================
+REPLACE CODE CELL 18 — Tune Ridge (IMPROVED)
+===============================================
+
+kf = KFold(n_splits=5, shuffle=True, random_state=42)
+
+print('='*60)
+print('TUNING 1: Ridge Regression')
+print('='*60)
+ridge_params = {'alpha': [0.001, 0.01, 0.1, 1.0, 10.0, 100.0]}
+ridge_gs = GridSearchCV(Ridge(), ridge_params, cv=kf, scoring='r2', n_jobs=-1)
+ridge_gs.fit(X_train_scaled, y_train)
+print(f'Best alpha: {ridge_gs.best_params_}')
+print(f'Best CV R²: {ridge_gs.best_score_:.5f}')
+ridge_best = ridge_gs.best_estimator_
+ridge_preds = ridge_best.predict(X_val_scaled)
+print(f'Val R²: {r2_score(y_val, ridge_preds):.5f}')
+results['Ridge (Tuned)'] = {'R2': r2_score(y_val, ridge_preds),
+                             'RMSE': np.sqrt(mean_squared_error(y_val, ridge_preds)),
+                             'MAE': mean_absolute_error(y_val, ridge_preds)}
+models['Ridge (Tuned)'] = ridge_best
+
+
+===============================================
+REPLACE CODE CELL 19 — Tune Random Forest (IMPROVED)
+===============================================
+
+print('='*60)
+print('TUNING 2: Random Forest')
+print('='*60)
+rf_params = {
+    'n_estimators': [300, 500, 700],
+    'max_depth': [15, 20, 25, None],
+    'min_samples_split': [2, 3, 5],
+    'min_samples_leaf': [1, 2, 3],
+}
+rf_rs = RandomizedSearchCV(RandomForestRegressor(random_state=42, n_jobs=-1),
+                           rf_params, n_iter=15, cv=kf, scoring='r2',
+                           random_state=42, n_jobs=-1)
+rf_rs.fit(X_train, y_train)
+print(f'Best params: {rf_rs.best_params_}')
+print(f'Best CV R²: {rf_rs.best_score_:.5f}')
+rf_best = rf_rs.best_estimator_
+rf_preds = rf_best.predict(X_val)
+print(f'Val R²: {r2_score(y_val, rf_preds):.5f}')
+results['Random Forest (Tuned)'] = {'R2': r2_score(y_val, rf_preds),
+                                     'RMSE': np.sqrt(mean_squared_error(y_val, rf_preds)),
+                                     'MAE': mean_absolute_error(y_val, rf_preds)}
+models['Random Forest (Tuned)'] = rf_best
+
+
+===============================================
+REPLACE CODE CELL 20 — Tune XGBoost/GBM (IMPROVED)
+===============================================
+
+print('='*60)
+if HAS_XGB:
+    print('TUNING 3: XGBoost')
+    print('='*60)
+    xgb_params = {
+        'n_estimators': [500, 800, 1200],
+        'max_depth': [5, 7, 9],
+        'learning_rate': [0.01, 0.03, 0.05, 0.1],
+        'subsample': [0.7, 0.8, 0.9],
+        'colsample_bytree': [0.7, 0.8, 0.9],
+        'reg_alpha': [0, 0.1, 0.5],
+        'reg_lambda': [0.5, 1.0, 2.0],
+    }
+    xgb_rs = RandomizedSearchCV(xgb.XGBRegressor(random_state=42, n_jobs=-1, verbosity=0),
+                                xgb_params, n_iter=25, cv=kf, scoring='r2',
+                                random_state=42, n_jobs=-1)
+    xgb_rs.fit(X_train, y_train)
+    print(f'Best params: {xgb_rs.best_params_}')
+    print(f'Best CV R²: {xgb_rs.best_score_:.5f}')
+    xgb_best = xgb_rs.best_estimator_
+    xgb_preds = xgb_best.predict(X_val)
+    print(f'Val R²: {r2_score(y_val, xgb_preds):.5f}')
+    results['XGBoost (Tuned)'] = {'R2': r2_score(y_val, xgb_preds),
+                                   'RMSE': np.sqrt(mean_squared_error(y_val, xgb_preds)),
+                                   'MAE': mean_absolute_error(y_val, xgb_preds)}
+    models['XGBoost (Tuned)'] = xgb_best
+else:
+    print('TUNING 3: Gradient Boosting (fallback)')
+    print('='*60)
+    gb_params = {
+        'n_estimators': [300, 500, 800],
+        'max_depth': [4, 6, 8],
+        'learning_rate': [0.01, 0.05, 0.1],
+        'subsample': [0.7, 0.8, 0.9],
+    }
+    gb_rs = RandomizedSearchCV(GradientBoostingRegressor(random_state=42),
+                               gb_params, n_iter=15, cv=kf, scoring='r2',
+                               random_state=42, n_jobs=-1)
+    gb_rs.fit(X_train, y_train)
+    print(f'Best params: {gb_rs.best_params_}')
+    print(f'Best CV R²: {gb_rs.best_score_:.5f}')
+    gb_best = gb_rs.best_estimator_
+    gb_preds = gb_best.predict(X_val)
+    print(f'Val R²: {r2_score(y_val, gb_preds):.5f}')
+    results['GradientBoosting (Tuned)'] = {'R2': r2_score(y_val, gb_preds),
+                                            'RMSE': np.sqrt(mean_squared_error(y_val, gb_preds)),
+                                            'MAE': mean_absolute_error(y_val, gb_preds)}
+    models['GradientBoosting (Tuned)'] = gb_best
+
+print('\nHyperparameter tuning complete!')
+
+
+===============================================
+REPLACE CODE CELL 25 — Final Model + Weighted Ensemble (IMPROVED)
+===============================================
+
+# Identify best model and retrain on full data
+print(f'Best model identified: {best_model_name}')
+print()
+
+# Check if best model needs scaling
+linear_names = ['Linear Regression', 'Ridge Regression', 'Lasso Regression', 'ElasticNet', 'Ridge (Tuned)']
+needs_scaling = any(ln in best_model_name for ln in linear_names)
+
+# Retrain best on full training data
+best_model = models[best_model_name]
+
+if needs_scaling:
+    scaler_full = StandardScaler()
+    X_full_scaled = scaler_full.fit_transform(X)
+    best_model.fit(X_full_scaled, y)
+    print('Retrained with scaling on full training data.')
+else:
+    best_model.fit(X, y)
+    print('Retrained on full training data.')
+
+# Build a WEIGHTED ensemble of top tree models
+tree_models_avail = {k: v for k, v in models.items() if hasattr(v, 'feature_importances_')}
+tree_results = {k: v for k, v in results.items() if k in tree_models_avail}
+top_names = sorted(tree_results.keys(), key=lambda k: tree_results[k]['R2'], reverse=True)[:4]
+
+print(f'\nTop tree models for ensemble: {top_names}')
+
+if len(top_names) >= 2:
+    # Retrain each on full data and get val predictions for weighting
+    val_preds_dict = {}
+    for name in top_names:
+        m = models[name]
+        m.fit(X, y)
+        val_preds_dict[name] = m.predict(X_val)
+    
+    # Simple averaging ensemble
+    avg_preds = np.mean([val_preds_dict[n] for n in top_names], axis=0)
+    avg_r2 = r2_score(y_val, avg_preds)
+    print(f'Average Ensemble Val R²: {avg_r2:.5f}')
+    
+    # Weighted by R² scores
+    weights = np.array([results[n]['R2'] for n in top_names])
+    weights = weights / weights.sum()
+    weighted_preds = np.average([val_preds_dict[n] for n in top_names], axis=0, weights=weights)
+    weighted_r2 = r2_score(y_val, weighted_preds)
+    print(f'Weighted Ensemble Val R²: {weighted_r2:.5f}')
+    
+    results['Avg Ensemble'] = {'R2': avg_r2,
+                                'RMSE': np.sqrt(mean_squared_error(y_val, avg_preds)),
+                                'MAE': mean_absolute_error(y_val, avg_preds)}
+    results['Weighted Ensemble'] = {'R2': weighted_r2,
+                                     'RMSE': np.sqrt(mean_squared_error(y_val, weighted_preds)),
+                                     'MAE': mean_absolute_error(y_val, weighted_preds)}
+    
+    # Pick best approach
+    all_candidates = {best_model_name: results[best_model_name]['R2'], 
+                      'Avg Ensemble': avg_r2, 'Weighted Ensemble': weighted_r2}
+    final_name = max(all_candidates, key=all_candidates.get)
+    print(f'\n✅ Best approach: {final_name} with R² = {all_candidates[final_name]:.5f}')
+else:
+    final_name = best_model_name
+
+print(f'\n🚀 Final model for submission: {final_name}')
+
+# Store ensemble info for prediction
+ensemble_top_names = top_names if len(top_names) >= 2 else []
+ensemble_weights = weights if len(top_names) >= 2 else []
+
+
+===============================================
+REPLACE CODE CELL 26 — Predictions (IMPROVED)
+===============================================
+
+# Predict on test set using the best approach
+if final_name in ['Avg Ensemble', 'Weighted Ensemble'] and len(ensemble_top_names) >= 2:
+    # Ensemble prediction
+    test_preds_list = []
+    for name in ensemble_top_names:
+        m = models[name]
+        pred = m.predict(X_test_final)
+        test_preds_list.append(pred)
+    
+    if final_name == 'Weighted Ensemble':
+        test_preds = np.average(test_preds_list, axis=0, weights=ensemble_weights)
+    else:
+        test_preds = np.mean(test_preds_list, axis=0)
+else:
+    if needs_scaling and final_name == best_model_name:
+        test_preds = best_model.predict(scaler_full.transform(X_test_final))
+    else:
+        test_preds = models[final_name].predict(X_test_final) if final_name in models else best_model.predict(X_test_final)
+
+# Ensure non-negative predictions
+test_preds = np.clip(test_preds, 0, None)
+
+print(f'Predictions generated for {len(test_preds)} test samples.')
+print(f'Prediction stats:')
+print(f'  Mean:   {test_preds.mean():.2f}')
+print(f'  Median: {np.median(test_preds):.2f}')
+print(f'  Min:    {test_preds.min():.2f}')
+print(f'  Max:    {test_preds.max():.2f}')
+print(f'  Std:    {test_preds.std():.2f}')
+
+print(f'\nTraining target stats for comparison:')
+print(f'  Mean:   {y.mean():.2f}')
+print(f'  Median: {y.median():.2f}')
+

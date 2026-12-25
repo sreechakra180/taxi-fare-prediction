@@ -1,0 +1,233 @@
+
+===============================================
+MARKDOWN CELL 1 — Title
+===============================================
+
+# 🚕 NYC Taxi Fare Prediction — Kaggle Competition Notebook
+
+**Objective:** Predict `total_amount` for taxi rides using regression models.
+**Metric:** R² Score
+**Approach:** Deep EDA → Feature Engineering → 7+ Models → Hyperparameter Tuning → Ensemble → Submission
+
+===============================================
+MARKDOWN CELL 2
+===============================================
+
+## 📦 Cell 1 — Imports
+
+===============================================
+CODE CELL 1 — Imports
+===============================================
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+import warnings
+warnings.filterwarnings('ignore')
+
+from sklearn.model_selection import train_test_split, cross_val_score, GridSearchCV, RandomizedSearchCV, KFold
+from sklearn.preprocessing import StandardScaler, LabelEncoder
+from sklearn.linear_model import LinearRegression, Ridge, Lasso, ElasticNet
+from sklearn.ensemble import RandomForestRegressor, GradientBoostingRegressor, VotingRegressor
+from sklearn.tree import DecisionTreeRegressor
+from sklearn.metrics import r2_score, mean_squared_error, mean_absolute_error
+
+try:
+    import xgboost as xgb
+    HAS_XGB = True
+except ImportError:
+    HAS_XGB = False
+    print('XGBoost not available')
+
+try:
+    import lightgbm as lgb
+    HAS_LGB = True
+except ImportError:
+    HAS_LGB = False
+    print('LightGBM not available')
+
+try:
+    from catboost import CatBoostRegressor
+    HAS_CB = True
+except ImportError:
+    HAS_CB = False
+    print('CatBoost not available')
+
+pd.set_option('display.max_columns', None)
+sns.set_style('whitegrid')
+print('All imports successful!')
+
+===============================================
+MARKDOWN CELL 3
+===============================================
+
+## 📂 Cell 2 — Load Data
+
+===============================================
+CODE CELL 2 — Load Data
+===============================================
+
+DATA_PATH = '/kaggle/input/mlp-term-1-2026-kaggle-assignment-1/'
+
+train = pd.read_csv(DATA_PATH + 'train.csv')
+test = pd.read_csv(DATA_PATH + 'test.csv')
+sample_sub = pd.read_csv(DATA_PATH + 'sample_submission.csv')
+
+print(f'Train shape: {train.shape}')
+print(f'Test shape:  {test.shape}')
+print(f'Submission shape: {sample_sub.shape}')
+print()
+print('Train columns:', train.columns.tolist())
+print()
+print('Test columns:', test.columns.tolist())
+print()
+train.head()
+
+===============================================
+MARKDOWN CELL 4
+===============================================
+
+## 🔍 Cell 3 — Exploratory Data Analysis (EDA)
+
+### 3.1 Data Types of Each Column
+
+===============================================
+CODE CELL 3 — Data Types
+===============================================
+
+print('='*60)
+print('DATA TYPES OF EACH COLUMN')
+print('='*60)
+for col in train.columns:
+    print(f'{col:30s} -> {train[col].dtype}')
+print()
+train.info()
+
+===============================================
+MARKDOWN CELL 5
+===============================================
+
+### 3.2 Descriptive Statistics of Numerical Columns
+
+===============================================
+CODE CELL 4 — Descriptive Statistics
+===============================================
+
+num_cols = train.select_dtypes(include=[np.number]).columns.tolist()
+print(f'Numerical columns ({len(num_cols)}): {num_cols}')
+print()
+
+desc = train[num_cols].describe().T
+desc['median'] = train[num_cols].median()
+desc['skew'] = train[num_cols].skew()
+desc[['count','mean','median','std','min','25%','50%','75%','max','skew']]
+
+===============================================
+MARKDOWN CELL 6
+===============================================
+
+### 3.3 Missing Values Analysis
+
+===============================================
+CODE CELL 5 — Missing Values
+===============================================
+
+print('='*60)
+print('MISSING VALUES')
+print('='*60)
+missing = train.isnull().sum()
+missing_pct = (missing / len(train) * 100).round(2)
+missing_df = pd.DataFrame({'Missing Count': missing, 'Missing %': missing_pct})
+missing_df = missing_df[missing_df['Missing Count'] > 0].sort_values('Missing %', ascending=False)
+if len(missing_df) == 0:
+    print('No missing values found in training data!')
+else:
+    print(missing_df)
+print()
+
+# Check test set too
+missing_test = test.isnull().sum()
+missing_test_df = pd.DataFrame({'Missing Count': missing_test, 'Missing %': (missing_test / len(test) * 100).round(2)})
+missing_test_df = missing_test_df[missing_test_df['Missing Count'] > 0].sort_values('Missing %', ascending=False)
+if len(missing_test_df) == 0:
+    print('No missing values in test data!')
+else:
+    print('Test set missing values:')
+    print(missing_test_df)
+
+===============================================
+MARKDOWN CELL 7
+===============================================
+
+### 3.4 Duplicate Rows Analysis
+
+===============================================
+CODE CELL 6 — Duplicates
+===============================================
+
+dup_count = train.duplicated().sum()
+print(f'Number of duplicate rows in train: {dup_count}')
+if dup_count > 0:
+    print(f'Percentage: {dup_count/len(train)*100:.2f}%')
+    train = train.drop_duplicates().reset_index(drop=True)
+    print(f'After dropping duplicates, train shape: {train.shape}')
+else:
+    print('No duplicates found — no action needed.')
+
+===============================================
+MARKDOWN CELL 8
+===============================================
+
+### 3.5 Outlier Detection & Handling
+
+===============================================
+CODE CELL 7 — Outlier Detection (Boxplots + IQR)
+===============================================
+
+target = 'total_amount'
+num_features = [c for c in num_cols if c != target]
+
+fig, axes = plt.subplots(2, 3, figsize=(18, 10))
+outlier_cols = ['trip_distance', 'tip_amount', 'total_amount', 'extra', 'tolls_amount', 'passenger_count']
+for i, col in enumerate(outlier_cols):
+    ax = axes[i//3][i%3]
+    ax.boxplot(train[col].dropna(), vert=True)
+    ax.set_title(f'{col}')
+plt.suptitle('Boxplots for Outlier Detection', fontsize=16)
+plt.tight_layout()
+plt.show()
+
+# IQR-based outlier report
+print('\n' + '='*60)
+print('OUTLIER REPORT (IQR Method)')
+print('='*60)
+for col in outlier_cols:
+    Q1 = train[col].quantile(0.25)
+    Q3 = train[col].quantile(0.75)
+    IQR = Q3 - Q1
+    lower = Q1 - 1.5 * IQR
+    upper = Q3 + 1.5 * IQR
+    outliers = ((train[col] < lower) | (train[col] > upper)).sum()
+    print(f'{col:25s} | Outliers: {outliers:5d} ({outliers/len(train)*100:.2f}%) | Range: [{lower:.2f}, {upper:.2f}]')
+
+===============================================
+CODE CELL 8 — Outlier Clipping
+===============================================
+
+# Clip outliers for key columns instead of dropping to preserve data
+# Reasoning: Dropping too many rows loses information; clipping retains samples
+clip_cols = {'trip_distance': (0, 50), 'tip_amount': (0, 50), 'total_amount': (0, 200),
+             'extra': (-1, 10), 'tolls_amount': (0, 30), 'passenger_count': (0, 6)}
+
+for col, (lo, hi) in clip_cols.items():
+    before = len(train)
+    train[col] = train[col].clip(lo, hi)
+    print(f'Clipped {col} to [{lo}, {hi}]')
+
+# Remove negative or zero fares (clearly erroneous)
+bad_fares = (train['total_amount'] <= 0).sum()
+print(f'\nRemoving {bad_fares} rows with total_amount <= 0')
+train = train[train['total_amount'] > 0].reset_index(drop=True)
+print(f'Train shape after cleaning: {train.shape}')
+

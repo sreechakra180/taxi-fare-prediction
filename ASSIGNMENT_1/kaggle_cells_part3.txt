@@ -1,0 +1,254 @@
+
+===============================================
+MARKDOWN CELL 14
+===============================================
+
+### 6.1 Prepare Features & Target
+
+===============================================
+CODE CELL 15 — Prepare X, y
+===============================================
+
+# Separate target
+TARGET = 'total_amount'
+test_ids = test_fe['id'].values if 'id' in test_fe.columns else np.arange(len(test_fe))
+
+drop_cols = [TARGET, 'id'] if 'id' in train_fe.columns else [TARGET]
+drop_cols_test = ['id'] if 'id' in test_fe.columns else []
+
+# Ensure same columns in train and test
+feature_cols = [c for c in train_fe.columns if c not in drop_cols]
+feature_cols_test = [c for c in feature_cols if c in test_fe.columns]
+
+X = train_fe[feature_cols_test].copy()
+y = train_fe[TARGET].copy()
+X_test_final = test_fe[feature_cols_test].copy()
+
+print(f'X shape: {X.shape}')
+print(f'y shape: {y.shape}')
+print(f'X_test shape: {X_test_final.shape}')
+print(f'\nFeatures used ({len(feature_cols_test)}):')
+print(feature_cols_test)
+
+# Log transform target for better distribution
+y_log = np.log1p(y)
+print(f'\nTarget stats: mean={y.mean():.2f}, median={y.median():.2f}, std={y.std():.2f}')
+
+===============================================
+CODE CELL 16 — Train/Val Split + Scaling
+===============================================
+
+# Train-validation split (80/20)
+X_train, X_val, y_train, y_val = train_test_split(X, y, test_size=0.2, random_state=42)
+y_train_log = np.log1p(y_train)
+y_val_log = np.log1p(y_val)
+
+# Scale features for linear models
+scaler = StandardScaler()
+X_train_scaled = scaler.fit_transform(X_train)
+X_val_scaled = scaler.transform(X_val)
+X_test_scaled = scaler.transform(X_test_final)
+
+print(f'Train: {X_train.shape}, Val: {X_val.shape}')
+
+# Explanation: We scale for linear models (LinearReg, Ridge, Lasso, ElasticNet)
+# Tree-based models (RF, GBM, XGB, LGB, CatBoost) do NOT require scaling.
+
+===============================================
+MARKDOWN CELL 15
+===============================================
+
+## 🤖 Cell 7 — Train Multiple Models (7+)
+
+Training 7+ different model types and comparing their validation R² scores.
+
+===============================================
+CODE CELL 17 — Train All Models
+===============================================
+
+results = {}
+models = {}
+
+def evaluate_model(name, model, X_tr, y_tr, X_v, y_v, use_log=False):
+    """Train, predict, evaluate and store results."""
+    model.fit(X_tr, y_tr)
+    preds = model.predict(X_v)
+    if use_log:
+        preds = np.expm1(preds)
+        y_true = np.expm1(y_v)
+    else:
+        y_true = y_v
+    preds = np.clip(preds, 0, None)  # No negative fares
+    r2 = r2_score(y_true, preds)
+    rmse = np.sqrt(mean_squared_error(y_true, preds))
+    mae = mean_absolute_error(y_true, preds)
+    results[name] = {'R2': r2, 'RMSE': rmse, 'MAE': mae}
+    models[name] = model
+    print(f'{name:30s} | R²: {r2:.5f} | RMSE: {rmse:.4f} | MAE: {mae:.4f}')
+    return model
+
+print('='*80)
+print('MODEL TRAINING & EVALUATION')
+print('='*80)
+
+# Model 1: Linear Regression (scaled)
+evaluate_model('Linear Regression', LinearRegression(), X_train_scaled, y_train, X_val_scaled, y_val)
+
+# Model 2: Ridge Regression (scaled)
+evaluate_model('Ridge Regression', Ridge(alpha=1.0), X_train_scaled, y_train, X_val_scaled, y_val)
+
+# Model 3: Lasso Regression (scaled)
+evaluate_model('Lasso Regression', Lasso(alpha=0.1), X_train_scaled, y_train, X_val_scaled, y_val)
+
+# Model 4: ElasticNet (scaled)
+evaluate_model('ElasticNet', ElasticNet(alpha=0.1, l1_ratio=0.5), X_train_scaled, y_train, X_val_scaled, y_val)
+
+# Model 5: Random Forest (unscaled)
+evaluate_model('Random Forest', RandomForestRegressor(n_estimators=200, max_depth=15, random_state=42, n_jobs=-1),
+               X_train, y_train, X_val, y_val)
+
+# Model 6: Gradient Boosting (unscaled)
+evaluate_model('Gradient Boosting', GradientBoostingRegressor(n_estimators=200, max_depth=5, learning_rate=0.1, random_state=42),
+               X_train, y_train, X_val, y_val)
+
+# Model 7: XGBoost
+if HAS_XGB:
+    evaluate_model('XGBoost', xgb.XGBRegressor(n_estimators=300, max_depth=6, learning_rate=0.1,
+                   random_state=42, n_jobs=-1, verbosity=0),
+                   X_train, y_train, X_val, y_val)
+
+# Model 8: LightGBM
+if HAS_LGB:
+    evaluate_model('LightGBM', lgb.LGBMRegressor(n_estimators=300, max_depth=7, learning_rate=0.1,
+                   random_state=42, n_jobs=-1, verbose=-1),
+                   X_train, y_train, X_val, y_val)
+
+# Model 9: CatBoost
+if HAS_CB:
+    evaluate_model('CatBoost', CatBoostRegressor(iterations=300, depth=6, learning_rate=0.1,
+                   random_state=42, verbose=0),
+                   X_train, y_train, X_val, y_val)
+
+# Model 10: Decision Tree (baseline)
+evaluate_model('Decision Tree', DecisionTreeRegressor(max_depth=10, random_state=42),
+               X_train, y_train, X_val, y_val)
+
+print('\nAll models trained successfully!')
+
+===============================================
+MARKDOWN CELL 16
+===============================================
+
+## 🎯 Cell 8 — Hyperparameter Tuning (3 Models)
+
+Tuning the top 3 models using GridSearchCV / RandomizedSearchCV.
+
+===============================================
+CODE CELL 18 — Tune Ridge
+===============================================
+
+kf = KFold(n_splits=5, shuffle=True, random_state=42)
+
+# =============================================
+# TUNING 1: Ridge Regression
+# =============================================
+print('='*60)
+print('TUNING 1: Ridge Regression')
+print('='*60)
+ridge_params = {'alpha': [0.01, 0.1, 1.0, 10.0, 100.0]}
+ridge_gs = GridSearchCV(Ridge(), ridge_params, cv=kf, scoring='r2', n_jobs=-1)
+ridge_gs.fit(X_train_scaled, y_train)
+print(f'Best alpha: {ridge_gs.best_params_}')
+print(f'Best CV R²: {ridge_gs.best_score_:.5f}')
+ridge_best = ridge_gs.best_estimator_
+ridge_preds = ridge_best.predict(X_val_scaled)
+print(f'Val R²: {r2_score(y_val, ridge_preds):.5f}')
+results['Ridge (Tuned)'] = {'R2': r2_score(y_val, ridge_preds),
+                             'RMSE': np.sqrt(mean_squared_error(y_val, ridge_preds)),
+                             'MAE': mean_absolute_error(y_val, ridge_preds)}
+models['Ridge (Tuned)'] = ridge_best
+
+===============================================
+CODE CELL 19 — Tune Random Forest
+===============================================
+
+# =============================================
+# TUNING 2: Random Forest
+# =============================================
+print('='*60)
+print('TUNING 2: Random Forest')
+print('='*60)
+rf_params = {
+    'n_estimators': [100, 200, 300],
+    'max_depth': [10, 15, 20, None],
+    'min_samples_split': [2, 5, 10],
+}
+rf_rs = RandomizedSearchCV(RandomForestRegressor(random_state=42, n_jobs=-1),
+                           rf_params, n_iter=10, cv=kf, scoring='r2',
+                           random_state=42, n_jobs=-1)
+rf_rs.fit(X_train, y_train)
+print(f'Best params: {rf_rs.best_params_}')
+print(f'Best CV R²: {rf_rs.best_score_:.5f}')
+rf_best = rf_rs.best_estimator_
+rf_preds = rf_best.predict(X_val)
+print(f'Val R²: {r2_score(y_val, rf_preds):.5f}')
+results['Random Forest (Tuned)'] = {'R2': r2_score(y_val, rf_preds),
+                                     'RMSE': np.sqrt(mean_squared_error(y_val, rf_preds)),
+                                     'MAE': mean_absolute_error(y_val, rf_preds)}
+models['Random Forest (Tuned)'] = rf_best
+
+===============================================
+CODE CELL 20 — Tune XGBoost / GBM
+===============================================
+
+# =============================================
+# TUNING 3: XGBoost (or GradientBoosting fallback)
+# =============================================
+print('='*60)
+if HAS_XGB:
+    print('TUNING 3: XGBoost')
+    print('='*60)
+    xgb_params = {
+        'n_estimators': [200, 400, 600],
+        'max_depth': [4, 6, 8],
+        'learning_rate': [0.01, 0.05, 0.1],
+        'subsample': [0.7, 0.8, 1.0],
+        'colsample_bytree': [0.7, 0.8, 1.0],
+    }
+    xgb_rs = RandomizedSearchCV(xgb.XGBRegressor(random_state=42, n_jobs=-1, verbosity=0),
+                                xgb_params, n_iter=15, cv=kf, scoring='r2',
+                                random_state=42, n_jobs=-1)
+    xgb_rs.fit(X_train, y_train)
+    print(f'Best params: {xgb_rs.best_params_}')
+    print(f'Best CV R²: {xgb_rs.best_score_:.5f}')
+    xgb_best = xgb_rs.best_estimator_
+    xgb_preds = xgb_best.predict(X_val)
+    print(f'Val R²: {r2_score(y_val, xgb_preds):.5f}')
+    results['XGBoost (Tuned)'] = {'R2': r2_score(y_val, xgb_preds),
+                                   'RMSE': np.sqrt(mean_squared_error(y_val, xgb_preds)),
+                                   'MAE': mean_absolute_error(y_val, xgb_preds)}
+    models['XGBoost (Tuned)'] = xgb_best
+else:
+    print('TUNING 3: Gradient Boosting (fallback)')
+    print('='*60)
+    gb_params = {
+        'n_estimators': [200, 300, 500],
+        'max_depth': [3, 5, 7],
+        'learning_rate': [0.01, 0.05, 0.1],
+    }
+    gb_rs = RandomizedSearchCV(GradientBoostingRegressor(random_state=42),
+                               gb_params, n_iter=10, cv=kf, scoring='r2',
+                               random_state=42, n_jobs=-1)
+    gb_rs.fit(X_train, y_train)
+    print(f'Best params: {gb_rs.best_params_}')
+    print(f'Best CV R²: {gb_rs.best_score_:.5f}')
+    gb_best = gb_rs.best_estimator_
+    gb_preds = gb_best.predict(X_val)
+    print(f'Val R²: {r2_score(y_val, gb_preds):.5f}')
+    results['GradientBoosting (Tuned)'] = {'R2': r2_score(y_val, gb_preds),
+                                            'RMSE': np.sqrt(mean_squared_error(y_val, gb_preds)),
+                                            'MAE': mean_absolute_error(y_val, gb_preds)}
+    models['GradientBoosting (Tuned)'] = gb_best
+
+print('\nHyperparameter tuning complete!')
+
